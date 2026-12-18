@@ -22,59 +22,107 @@ jobs:
           curl -fL "https://github.com/dortania/OpenCore-Legacy-Patcher/releases/latest/download/OpenCore-Patcher.pkg" -o OpenCore-Patcher.pkg
           sudo installer -pkg OpenCore-Patcher.pkg -target /
 
-      - name: Build OpenCore EFI
+      - name: Build and capture OpenCore EFI
         run: |
           set -e
-          OCLP_BIN="/Library/Application Support/Dortania/OpenCore-Patcher.app/Contents/MacOS/OpenCore-Patcher"
-          if [ ! -f "$OCLP_BIN" ]; then
-            OCLP_BIN="/Applications/OpenCore-Patcher.app/Contents/MacOS/OpenCore-Patcher"
-          fi
-          echo "Using: $OCLP_BIN"
-
-          MODEL="${{ github.event.inputs.model }}"
-          ARGS=(--build --model "$MODEL")
-          if [ "${{ github.event.inputs.verbose }}" = "true" ]; then
-            ARGS+=(--verbose)
-          fi
-
           mkdir -p out
+          sudo python3 - "${{ github.event.inputs.model }}" "${{ github.event.inputs.verbose }}" <<'EOF'
+          import os, pty, re, select, shutil, signal, subprocess, sys
 
-          printf '\n%.0s' {1..10} | sudo "$OCLP_BIN" "${ARGS[@]}" 2>&1 | tee build.log || true
-          BUILD_PATH=$(python3 -c 'import re,pathlib; t=re.sub(r"\x1b\[[0-9;]*m","",pathlib.Path("build.log").read_text(errors="ignore")); m=re.findall(r"(/[^\n\r\x22]*OpenCore-Build)",t); print(m[-1].strip() if m else "")')
-          echo "Parsed BUILD_PATH: '$BUILD_PATH'"
-          if [ -n "$BUILD_PATH" ]; then
-            sudo ls -la "$BUILD_PATH" || true
-          fi
+          model = sys.argv[1]
+          verbose = sys.argv[2] == "true"
 
-          if [ -n "$BUILD_PATH" ] && sudo test -d "$BUILD_PATH/EFI"; then
-            echo "Found EFI at: $BUILD_PATH/EFI"
-            sudo cp -R "$BUILD_PATH/EFI" out/EFI
-          else
-            echo "Direct output not accessible or missing, using virtual GPT disk..."
-            hdiutil create -size 600m -layout NONE -ov oclp_target.dmg
-            DISK_DEV=$(hdiutil attach -nomount oclp_target.dmg | awk 'NR==1 {print $1}')
-            DISK_BASE=$(basename "$DISK_DEV")
-            sudo diskutil partitionDisk "$DISK_DEV" GPT "MS-DOS FAT32" OCLP_DATA 100%
-            EFI_PART="${DISK_BASE}s1"
-            printf '\n%.0s' {1..10} | sudo "$OCLP_BIN" "${ARGS[@]}" --disk "$EFI_PART" 2>&1 | tee build_part.log || true
-            sudo diskutil mount "$EFI_PART" || true
-            MNT=$(diskutil info "$EFI_PART" | awk -F: '/Mount Point/ {sub(/^[ \t]+/, "", $2); print $2}')
-            if [ -z "$MNT" ] || ! sudo test -d "$MNT/EFI"; then
-              sudo diskutil unmount "$EFI_PART" || true
-              printf '\n%.0s' {1..10} | sudo "$OCLP_BIN" "${ARGS[@]}" --disk "$DISK_BASE" 2>&1 | tee build_disk.log || true
-              sudo diskutil mount "$EFI_PART" || true
-              MNT=$(diskutil info "$EFI_PART" | awk -F: '/Mount Point/ {sub(/^[ \t]+/, "", $2); print $2}')
-            fi
-            if [ -n "$MNT" ] && sudo test -d "$MNT/EFI"; then
-              sudo cp -R "$MNT/EFI" out/EFI
-            fi
-            hdiutil detach "$DISK_DEV" || true
-          fi
+          oclp_bin = "/Library/Application Support/Dortania/OpenCore-Patcher.app/Contents/MacOS/OpenCore-Patcher"
+          if not os.path.isfile(oclp_bin):
+              oclp_bin = "/Applications/OpenCore-Patcher.app/Contents/MacOS/OpenCore-Patcher"
 
-          if [ -d out/EFI ]; then
-            sudo chown -R "$(whoami)" out/EFI
-            chmod -R u+rwX out/EFI
-          fi
+          cmd = [oclp_bin, "--build", "--model", model]
+          if verbose:
+              cmd.append("--verbose")
+          print("Running:", cmd, flush=True)
+
+          master_fd, slave_fd = pty.openpty()
+          env = os.environ.copy()
+          env["PYTHONUNBUFFERED"] = "1"
+          proc = subprocess.Popen(
+              cmd,
+              stdin=subprocess.PIPE,
+              stdout=slave_fd,
+              stderr=slave_fd,
+              env=env,
+              start_new_session=True,
+              close_fds=True,
+          )
+          os.close(slave_fd)
+          try:
+              proc.stdin.write(b"\n" * 10)
+              proc.stdin.flush()
+              proc.stdin.close()
+          except BrokenPipeError:
+              pass
+
+          ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+          path_re = re.compile(r"(/[^\s\"']+/Build-Folder/OpenCore-Build)(?=\s|$)")
+          buf = ""
+          copied = False
+
+          def try_copy(build_dir):
+              global copied
+              efi_src = os.path.join(build_dir, "EFI")
+              print(f"\n[capture] Checking {efi_src}", flush=True)
+              if os.path.isdir(efi_src):
+                  dst = os.path.abspath("out/EFI")
+                  if os.path.exists(dst):
+                      shutil.rmtree(dst)
+                  shutil.copytree(efi_src, dst, symlinks=True)
+                  copied = True
+                  print(f"[capture] Copied EFI to {dst}", flush=True)
+              else:
+                  print(f"[capture] Not found: {efi_src}", flush=True)
+
+          def pause_and_copy(build_dir):
+              try:
+                  os.killpg(os.getpgid(proc.pid), signal.SIGSTOP)
+              except ProcessLookupError:
+                  pass
+              try:
+                  try_copy(build_dir)
+              finally:
+                  try:
+                      os.killpg(os.getpgid(proc.pid), signal.SIGCONT)
+                  except ProcessLookupError:
+                      pass
+
+          while True:
+              rlist, _, _ = select.select([master_fd], [], [], 0.05)
+              if master_fd in rlist:
+                  try:
+                      chunk = os.read(master_fd, 1024)
+                  except OSError:
+                      break
+                  if not chunk:
+                      break
+                  text = chunk.decode("utf-8", errors="replace")
+                  sys.stdout.write(text)
+                  sys.stdout.flush()
+                  buf += ansi_re.sub("", text)
+                  if not copied:
+                      m = path_re.search(buf)
+                      if m:
+                          pause_and_copy(m.group(1))
+                  if len(buf) > 16384:
+                      buf = buf[-8192:]
+              elif proc.poll() is not None:
+                  break
+
+          os.close(master_fd)
+          rc = proc.wait()
+          print(f"\n[capture] OCLP exited with code {rc}, copied={copied}", flush=True)
+          if not copied:
+              sys.exit(1)
+          EOF
+          sudo chown -R "$(whoami)" out/EFI
+          chmod -R u+rwX out/EFI
           test -f out/EFI/BOOT/BOOTx64.efi
           test -f out/EFI/OC/config.plist
           ls -la out/EFI out/EFI/BOOT out/EFI/OC
