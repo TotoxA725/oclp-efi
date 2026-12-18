@@ -30,12 +30,10 @@ jobs:
             OCLP_BIN="/Applications/OpenCore-Patcher.app/Contents/MacOS/OpenCore-Patcher"
           fi
           echo "Using: $OCLP_BIN"
-          HELP_OUT=$("$OCLP_BIN" --help 2>&1 || true)
-          echo "$HELP_OUT"
 
           MODEL="${{ github.event.inputs.model }}"
           ARGS=(--build --model "$MODEL")
-          if [ "${{ github.event.inputs.verbose }}" = "true" ] && echo "$HELP_OUT" | grep -q -- "--verbose"; then
+          if [ "${{ github.event.inputs.verbose }}" = "true" ]; then
             ARGS+=(--verbose)
           fi
 
@@ -43,26 +41,31 @@ jobs:
 
           printf '\n%.0s' {1..10} | sudo "$OCLP_BIN" "${ARGS[@]}" 2>&1 | tee build.log || true
           BUILD_PATH=$(python3 -c 'import re,pathlib; t=re.sub(r"\x1b\[[0-9;]*m","",pathlib.Path("build.log").read_text(errors="ignore")); m=re.findall(r"(/[^\n\r\x22]*OpenCore-Build)",t); print(m[-1].strip() if m else "")')
+          echo "Parsed BUILD_PATH: '$BUILD_PATH'"
+          if [ -n "$BUILD_PATH" ]; then
+            sudo ls -la "$BUILD_PATH" || true
+          fi
 
-          if [ -n "$BUILD_PATH" ] && [ -d "$BUILD_PATH/EFI" ]; then
+          if [ -n "$BUILD_PATH" ] && sudo test -d "$BUILD_PATH/EFI"; then
             echo "Found EFI at: $BUILD_PATH/EFI"
             sudo cp -R "$BUILD_PATH/EFI" out/EFI
           else
-            echo "Direct output not found, falling back to virtual GPT disk..."
-            hdiutil create -size 400m -fs "MS-DOS FAT32" -layout GPTSPUD -volname OCLP_DATA -type UDRW -ov oclp_target.dmg
+            echo "Direct output not accessible or missing, using virtual GPT disk..."
+            hdiutil create -size 600m -layout NONE -ov oclp_target.dmg
             DISK_DEV=$(hdiutil attach -nomount oclp_target.dmg | awk 'NR==1 {print $1}')
             DISK_BASE=$(basename "$DISK_DEV")
+            sudo diskutil partitionDisk "$DISK_DEV" GPT "MS-DOS FAT32" OCLP_DATA 100%
             EFI_PART="${DISK_BASE}s1"
             printf '\n%.0s' {1..10} | sudo "$OCLP_BIN" "${ARGS[@]}" --disk "$EFI_PART" 2>&1 | tee build_part.log || true
             sudo diskutil mount "$EFI_PART" || true
             MNT=$(diskutil info "$EFI_PART" | awk -F: '/Mount Point/ {sub(/^[ \t]+/, "", $2); print $2}')
-            if [ -z "$MNT" ] || [ ! -d "$MNT/EFI" ]; then
+            if [ -z "$MNT" ] || ! sudo test -d "$MNT/EFI"; then
               sudo diskutil unmount "$EFI_PART" || true
               printf '\n%.0s' {1..10} | sudo "$OCLP_BIN" "${ARGS[@]}" --disk "$DISK_BASE" 2>&1 | tee build_disk.log || true
               sudo diskutil mount "$EFI_PART" || true
               MNT=$(diskutil info "$EFI_PART" | awk -F: '/Mount Point/ {sub(/^[ \t]+/, "", $2); print $2}')
             fi
-            if [ -n "$MNT" ] && [ -d "$MNT/EFI" ]; then
+            if [ -n "$MNT" ] && sudo test -d "$MNT/EFI"; then
               sudo cp -R "$MNT/EFI" out/EFI
             fi
             hdiutil detach "$DISK_DEV" || true
