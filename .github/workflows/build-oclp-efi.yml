@@ -14,7 +14,7 @@ on:
 
 jobs:
   build-efi:
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Download and install OpenCore Legacy Patcher
         run: |
