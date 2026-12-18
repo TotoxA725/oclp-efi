@@ -66,17 +66,36 @@ jobs:
           buf = ""
           copied = False
 
+          def dump_tree(root):
+              print(f"\n[capture] Listing {root}:", flush=True)
+              for cur, dirs, files in os.walk(root):
+                  rel = os.path.relpath(cur, root)
+                  depth = 0 if rel == "." else rel.count(os.sep) + 1
+                  if depth > 3:
+                      dirs[:] = []
+                      continue
+                  dirs.sort()
+                  for name in sorted(files):
+                      p = os.path.join(cur, name)
+                      if os.path.islink(p):
+                          print(f"  LINK {os.path.join(rel, name)} -> {os.readlink(p)}", flush=True)
+                      elif depth <= 2 or name.endswith((".efi", ".plist")):
+                          sz = os.path.getsize(p) if os.path.exists(p) else -1
+                          print(f"  FILE {os.path.join(rel, name)} ({sz} B)", flush=True)
+
           def try_copy(build_dir):
               global copied
+              print(f"\n[capture] Build dir contents: {os.listdir(build_dir) if os.path.isdir(build_dir) else 'MISSING'}", flush=True)
               efi_src = os.path.join(build_dir, "EFI")
-              print(f"\n[capture] Checking {efi_src}", flush=True)
+              print(f"[capture] Checking {efi_src}", flush=True)
               if os.path.isdir(efi_src):
+                  dump_tree(build_dir)
                   dst = os.path.abspath("out/EFI")
                   if os.path.exists(dst):
                       shutil.rmtree(dst)
-                  shutil.copytree(efi_src, dst, symlinks=True)
+                  shutil.copytree(efi_src, dst, symlinks=False)
                   copied = True
-                  print(f"[capture] Copied EFI to {dst}", flush=True)
+                  print(f"[capture] Copied EFI (dereferenced symlinks) to {dst}", flush=True)
               else:
                   print(f"[capture] Not found: {efi_src}", flush=True)
 
@@ -123,11 +142,23 @@ jobs:
           EOF
           sudo chown -R "$(whoami)" out/EFI
           chmod -R u+rwX out/EFI
-          test -f out/EFI/BOOT/BOOTx64.efi
-          test -f out/EFI/OC/config.plist
-          ls -la out/EFI out/EFI/BOOT out/EFI/OC
+          echo "=== Contents of out/EFI ==="
+          ls -la out/EFI
+          ls -la out/EFI/BOOT 2>&1 || true
+          ls -la out/EFI/OC 2>&1 || true
+          MISSING=0
+          if [ ! -f out/EFI/BOOT/BOOTx64.efi ]; then
+            echo "ERROR: Missing out/EFI/BOOT/BOOTx64.efi"
+            MISSING=1
+          fi
+          if [ ! -f out/EFI/OC/config.plist ]; then
+            echo "ERROR: Missing out/EFI/OC/config.plist"
+            MISSING=1
+          fi
+          exit "$MISSING"
 
       - name: Upload EFI artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: EFI-${{ github.event.inputs.model }}
